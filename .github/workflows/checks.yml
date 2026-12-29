@@ -1,0 +1,77 @@
+name: Checks
+# The output of every step that touches the private repository goes to a file that is kept there.
+# No artifact or cache may hold private material: both are public here.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  find:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: engine
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      jobs: ${{ steps.run.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: Otzaria/tzurat-hadaf-data
+          ref: main
+          token: ${{ secrets.ENGINE_TOKEN }}
+          persist-credentials: false
+          path: ops
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.4'
+      - name: Find the commits that were not checked
+        id: run
+        env:
+          RUNNER_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+        run: python ops/runner/run.py find > /dev/null 2>&1 || { echo "::error::Failed"; exit 1; }
+      # GitHub stops the schedule of a public repository that had no commit for 60 days.
+      - name: Keep the schedule active
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --silent --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/enable"
+  check:
+    needs: find
+    if: needs.find.outputs.jobs != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: engine
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.find.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: Otzaria/tzurat-hadaf-data
+          ref: main
+          token: ${{ secrets.ENGINE_TOKEN }}
+          persist-credentials: false
+          path: ops
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.4'
+      - name: Check the commit
+        env:
+          RUNNER_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+          PUBLIC_TOKEN: ${{ github.token }}
+          LOG: ${{ matrix.check }}-${{ matrix.commit }}.log
+          COMMIT: ${{ matrix.commit }}
+          CHECK: ${{ matrix.check }}
+        run: |
+          python ops/runner/run.py verify --commit "$COMMIT" --check "$CHECK" > "$RUNNER_TEMP/$LOG" 2>&1 || { echo "::error::Failed. The log is kept privately."; exit 1; }
+      - name: Keep the log privately
+        if: always()
+        env:
+          RUNNER_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+          LOG: ${{ matrix.check }}-${{ matrix.commit }}.log
+        run: python ops/runner/run.py keep-log "$RUNNER_TEMP/$LOG" > /dev/null 2>&1 || echo "::warning::The log was not kept"

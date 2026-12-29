@@ -1,0 +1,101 @@
+name: Build
+run-name: build ${{ inputs.request_id }}
+# The output of every step that touches the private repository goes to a file that is kept there.
+# No artifact or cache may hold private material: both are public here.
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        required: true
+        type: string
+      requester_run_id:
+        required: true
+        type: string
+      input_release:
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ inputs.request_id }}
+  cancel-in-progress: false
+jobs:
+  layout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: engine
+    strategy:
+      fail-fast: false
+      matrix:
+        book: [Genesis, Exodus, Leviticus, Numbers, Deuteronomy]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: Otzaria/tzurat-hadaf-data
+          ref: main
+          token: ${{ secrets.ENGINE_TOKEN }}
+          persist-credentials: false
+          path: ops
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.4'
+      - name: Lay out the book
+        env:
+          RUNNER_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+          PUBLIC_TOKEN: ${{ github.token }}
+          LOG: layout-${{ matrix.book }}-${{ github.run_attempt }}.log
+          BOOK: ${{ matrix.book }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          REQUESTER_RUN_ID: ${{ inputs.requester_run_id }}
+        run: |
+          python ops/runner/run.py layout --book "$BOOK" --request-id "$REQUEST_ID" --requester-run-id "$REQUESTER_RUN_ID" > "$RUNNER_TEMP/$LOG" 2>&1 || { echo "::error::Failed. The log is kept privately."; exit 1; }
+      - name: Keep the log privately
+        if: always()
+        env:
+          RUNNER_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+          LOG: layout-${{ matrix.book }}-${{ github.run_attempt }}.log
+        run: python ops/runner/run.py keep-log "$RUNNER_TEMP/$LOG" > /dev/null 2>&1 || echo "::warning::The log was not kept"
+  build:
+    needs: layout
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: engine
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: Otzaria/tzurat-hadaf-data
+          ref: main
+          token: ${{ secrets.ENGINE_TOKEN }}
+          persist-credentials: false
+          path: ops
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.4'
+      - name: Join and check the books
+        id: run
+        env:
+          RUNNER_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+          PUBLIC_TOKEN: ${{ github.token }}
+          LOG: build-${{ github.run_attempt }}.log
+          REQUEST_ID: ${{ inputs.request_id }}
+          REQUESTER_RUN_ID: ${{ inputs.requester_run_id }}
+        run: |
+          python ops/runner/run.py build --request-id "$REQUEST_ID" --requester-run-id "$REQUESTER_RUN_ID" > "$RUNNER_TEMP/$LOG" 2>&1 || { echo "::error::Failed. The log is kept privately."; exit 1; }
+      - name: Keep the log privately
+        if: always()
+        env:
+          RUNNER_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+          LOG: build-${{ github.run_attempt }}.log
+        run: python ops/runner/run.py keep-log "$RUNNER_TEMP/$LOG" > /dev/null 2>&1 || echo "::warning::The log was not kept"
+      - name: Say what is next
+        env:
+          RESULT: ${{ steps.run.outputs.result }}
+        run: echo "Result - $RESULT" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the approved bundle
+        if: steps.run.outputs.result == 'approved'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: approved-fixed-pages-${{ inputs.request_id }}-${{ github.run_attempt }}
+          path: approved/
+          retention-days: 30
+          if-no-files-found: error
